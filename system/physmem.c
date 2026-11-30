@@ -1635,6 +1635,19 @@ static int file_ram_open(const char *path,
     int fd = -1;
 
     *created = false;
+    /*
+     * "/dev/fd/<n>": use descriptor n, inherited from the program that started QEMU. On macOS, opening
+     * /dev/fd/<n> fails for a POSIX shared-memory object (Jacket: card-visible memory made by another
+     * program, e.g. TinyGPU's server); a dup works for any descriptor.
+     */
+    if (g_str_has_prefix(path, "/dev/fd/")) {
+        char *end;
+        long n = strtol(path + 8, &end, 10);
+        if (*end == '\0' && n >= 0) {
+            fd = dup((int)n);
+            return fd >= 0 ? fd : -errno;
+        }
+    }
     for (;;) {
         fd = open(path, readonly ? O_RDONLY : O_RDWR);
         if (fd >= 0) {
