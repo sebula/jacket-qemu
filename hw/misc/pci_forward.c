@@ -39,8 +39,8 @@ struct PCIForwardState {
     PCIDevice pdev;
     char *path;
     int io_fd, irq_fd;
-    PCIForwardBar bar[3];
-    /* The card's own IDs, so the guest's driver sees the real card (0 keeps the class default). */
+    PCIForwardBar bar[6];       /* by the card's BAR number */
+    /* Overrides of the card's own IDs (0: the card's, from the server's description). */
     uint16_t device_id, subsys_vendor_id, subsys_id;
     uint8_t revision;
     /* BARs (bit n: the card's BAR n) the guest reaches directly, mapped from the Jacket driver, instead of
@@ -54,12 +54,22 @@ struct PCIForwardState {
 
 /* One request, one reply, both little-endian. */
 struct QEMU_PACKED fwd_req {
-    uint8_t op;      /* 0 read, 1 write, 2 link (addr: target gen, value: retrain; reply: gen now) */
+    uint8_t op;      /* 0 read, 1 write, 2 link (addr: target gen, value: retrain; reply: gen now),
+                      * 3 describe (reply: struct fwd_desc, not a u64) */
     uint8_t bar;
     uint8_t size;
     uint8_t pad[5];
     uint64_t addr;
     uint64_t value;
+};
+
+/* The card, as the server describes it: any vendor, any layout. */
+struct QEMU_PACKED fwd_desc {
+    uint16_t vendor, device, subsys_vendor, subsys;
+    uint32_t class_code;     /* base << 16 | sub << 8 | programming interface */
+    uint8_t revision, pad[3];
+    uint64_t bar_size[6];    /* 0: no BAR here (or the upper half of a 64-bit one) */
+    uint32_t bar_flags[6];   /* the BAR register's low bits: 1 I/O, 4 64-bit, 8 prefetchable */
 };
 
 static bool xfer(int fd, void *buf, size_t len, bool out)
@@ -184,8 +194,7 @@ static void *jk_map_bar(PCIForwardState *s, int bar, uint64_t size, Error **errp
 static void fwd_realize(PCIDevice *pdev, Error **errp)
 {
     PCIForwardState *s = PCI_FORWARD(pdev);
-    static const uint64_t sizes[3] = { 16 * MiB, 256 * MiB, 32 * MiB };
-    static const int slots[3] = { 0, 1, 3 };
+    struct fwd_desc d;
 
     if (!s->path) {
         error_setg(errp, "pci-forward: the 'socket' property is required");
@@ -200,6 +209,20 @@ static void fwd_realize(PCIDevice *pdev, Error **errp)
         return;
     }
     qemu_set_fd_handler(s->irq_fd, fwd_irq_ready, NULL, s);
+
+    /* What the card is: IDs, class and BAR layout, from the server (the real card's). */
+    struct fwd_req q = { .op = 3 };
+    if (!xfer(s->io_fd, &q, sizeof(q), true) || !xfer(s->io_fd, &d, sizeof(d), false)) {
+        error_setg(errp, "pci-forward: the server did not describe the card");
+        return;
+    }
+    pci_config_set_vendor_id(pdev->config, le16_to_cpu(d.vendor));
+    pci_config_set_device_id(pdev->config, le16_to_cpu(d.device));
+    pci_config_set_revision(pdev->config, d.revision);
+    pci_config_set_class(pdev->config, le32_to_cpu(d.class_code) >> 8);
+    pci_config_set_prog_interface(pdev->config, le32_to_cpu(d.class_code) & 0xff);
+    pci_set_word(pdev->config + PCI_SUBSYSTEM_VENDOR_ID, le16_to_cpu(d.subsys_vendor));
+    pci_set_word(pdev->config + PCI_SUBSYSTEM_ID, le16_to_cpu(d.subsys));
 
     pci_config_set_interrupt_pin(pdev->config, 1);
     /* Behind a PCIe port, be a PCIe endpoint with the card's own link capability (Gen4 x16), so the
@@ -221,35 +244,32 @@ static void fwd_realize(PCIDevice *pdev, Error **errp)
         pci_set_word(pdev->config + PCI_SUBSYSTEM_VENDOR_ID, s->subsys_vendor_id);
         pci_set_word(pdev->config + PCI_SUBSYSTEM_ID, s->subsys_id);
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 6; i++) {
+        uint64_t size = le64_to_cpu(d.bar_size[i]);
+        uint32_t flags = le32_to_cpu(d.bar_flags[i]);
+        if (!size || (flags & PCI_BASE_ADDRESS_SPACE_IO)) {
+            continue;   /* no BAR, or I/O space (not forwarded) */
+        }
         g_autofree char *name = g_strdup_printf("pci-forward-bar%d", i);
         s->bar[i].dev = s;
-        s->bar[i].index = slots[i];
-        if (s->direct_bars & (1u << slots[i])) {
+        s->bar[i].index = i;
+        if (s->direct_bars & (1u << i)) {
 #ifdef __APPLE__
-            void *ptr = jk_map_bar(s, slots[i], sizes[i], errp);
+            void *ptr = jk_map_bar(s, i, size, errp);
             if (!ptr) {
                 return;
             }
-            memory_region_init_ram_device_ptr(&s->bar[i].mr, OBJECT(s), name, sizes[i], ptr);
-            continue;
+            memory_region_init_ram_device_ptr(&s->bar[i].mr, OBJECT(s), name, size, ptr);
 #else
             error_setg(errp, "pci-forward: direct-bars needs macOS");
             return;
 #endif
+        } else {
+            memory_region_init_io(&s->bar[i].mr, OBJECT(s), &fwd_ops, &s->bar[i], name, size);
         }
-        memory_region_init_io(&s->bar[i].mr, OBJECT(s), &fwd_ops, &s->bar[i],
-                              name, sizes[i]);
-    }
-    /* The layout of an NVIDIA card: registers in BAR 0, a window onto its
-     * memory in BAR 1, and a second 64-bit window in BAR 3.  NVIDIA's Linux
-     * driver refuses a device without the third.
-     */
-    pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar[0].mr);
-    for (int i = 1; i < 3; i++) {
-        pci_register_bar(pdev, slots[i], PCI_BASE_ADDRESS_SPACE_MEMORY |
-                         PCI_BASE_ADDRESS_MEM_TYPE_64 |
-                         PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar[i].mr);
+        pci_register_bar(pdev, i, PCI_BASE_ADDRESS_SPACE_MEMORY |
+                         (flags & PCI_BASE_ADDRESS_MEM_TYPE_64) | (flags & PCI_BASE_ADDRESS_MEM_PREFETCH),
+                         &s->bar[i].mr);
     }
 }
 
@@ -350,10 +370,8 @@ static void fwd_class_init(ObjectClass *class, const void *data)
 
     k->realize = fwd_realize;
     k->exit = fwd_exit;
-    k->vendor_id = 0x10de;          /* NVIDIA */
-    k->device_id = 0x2f04;          /* GeForce RTX 5070 */
-    k->revision = 0xa1;
-    k->class_id = PCI_CLASS_DISPLAY_3D;
+    /* IDs, class and BARs come from the card itself, at realize (the server's description). */
+    k->class_id = PCI_CLASS_DISPLAY_OTHER;
     device_class_set_props(dc, fwd_properties);
     device_class_set_parent_realize(dc, fwd_dc_realize, &fwd_parent_dc_realize);
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
