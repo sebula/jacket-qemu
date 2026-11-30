@@ -2334,6 +2334,154 @@ static void hvf_sync_vtimer(CPUState *cpu)
     }
 }
 
+/*
+ * Jacket: emulate an MMIO access the CPU reported without a syndrome (ISV = 0): load/store pairs,
+ * write-back forms and SIMD registers, as a guest driver's memcpy into a forwarded BAR produces.
+ * Reads the instruction at the guest's PC and splits it into accesses of at most 8 bytes.
+ * Returns false (and says why) for anything it does not decode.
+ */
+static uint64_t jk_get_q_half(CPUState *cpu, int t, int half)
+{
+    hv_simd_fp_uchar16_t v;
+    uint64_t out;
+    assert_hvf_ok(hv_vcpu_get_simd_fp_reg(cpu->accel->fd, HV_SIMD_FP_REG_Q0 + t, &v));
+    memcpy(&out, (uint8_t *)&v + half * 8, 8);
+    return out;
+}
+
+static void jk_set_q(CPUState *cpu, int t, uint64_t lo, uint64_t hi)
+{
+    hv_simd_fp_uchar16_t v;
+    memcpy((uint8_t *)&v, &lo, 8);
+    memcpy((uint8_t *)&v + 8, &hi, 8);
+    assert_hvf_ok(hv_vcpu_set_simd_fp_reg(cpu->accel->fd, HV_SIMD_FP_REG_Q0 + t, v));
+}
+
+static bool jk_emulate_no_isv(CPUState *cpu, uint64_t fault_va, uint64_t fault_ipa)
+{
+    ARMCPU *arm_cpu = ARM_CPU(cpu);
+    CPUARMState *env = &arm_cpu->env;
+    AddressSpace *as = cpu_get_address_space(cpu, ARMASIdx_NS);
+    uint32_t insn = 0;
+
+    cpu_synchronize_state(cpu);
+    if (cpu_memory_rw_debug(cpu, env->pc, &insn, 4, false) != 0) {
+        error_report("jacket: no-ISV MMIO at %#" PRIx64 ": cannot read the instruction at pc %#" PRIx64,
+                     fault_va, env->pc);
+        return false;
+    }
+    flush_cpu_state(cpu);
+
+    int rt = insn & 31, rn = (insn >> 5) & 31, rt2 = -1;
+    bool vec = (insn >> 26) & 1, load, sign = false, sign32 = false;
+    int size;                     /* bytes per register */
+    int64_t off = 0;
+    int wb = 0;                   /* 0 none, 1 pre-index, 2 post-index */
+
+    if ((insn & 0x3a000000) == 0x28000000) {                 /* LDP/STP/LDNP/STNP/LDPSW */
+        int opc = insn >> 30, type = (insn >> 23) & 3;
+        load = (insn >> 22) & 1;
+        rt2 = (insn >> 10) & 31;
+        if (vec) {
+            size = 4 << opc;
+            if (opc == 3) goto unknown;
+        } else {
+            if (opc == 3 || (opc == 1 && !load)) goto unknown;
+            size = opc == 2 ? 8 : 4;
+            sign = opc == 1;
+        }
+        off = sextract64(insn, 15, 7) * size;
+        wb = type == 1 ? 2 : type == 3 ? 1 : 0;
+    } else if ((insn & 0x3b000000) == 0x39000000 ||          /* LDR/STR unsigned offset */
+               (insn & 0x3b200000) == 0x38000000 ||          /* pre/post-index, unscaled */
+               (insn & 0x3b200c00) == 0x38200800) {          /* register offset */
+        int sz = insn >> 30, opc = (insn >> 22) & 3;
+        if (vec) {
+            size = (opc & 2) ? 16 : 1 << sz;
+            if ((opc & 2) && sz != 0) goto unknown;
+            load = opc & 1;
+        } else {
+            size = 1 << sz;
+            load = opc != 0;
+            if (opc >= 2) {
+                if (sz == 3) goto unknown;                   /* prefetch */
+                sign = true;
+                sign32 = opc == 3;
+            }
+        }
+        if ((insn & 0x3b000000) == 0x39000000) {
+            off = (int64_t)((insn >> 10) & 0xfff) * size;
+        } else if ((insn & 0x3b200c00) == 0x38200800) {
+            int rm = (insn >> 16) & 31, option = (insn >> 13) & 7, s = (insn >> 12) & 1;
+            uint64_t x = hvf_get_reg(cpu, rm);
+            if (option == 2) x = (uint32_t)x;                /* UXTW */
+            else if (option == 6) x = (int64_t)(int32_t)x;   /* SXTW */
+            else if (option != 3 && option != 7) goto unknown;
+            off = (int64_t)(x << (s ? __builtin_ctz(size) : 0));
+        } else {
+            int type = (insn >> 10) & 3;
+            off = sextract64(insn, 12, 9);
+            if (type == 2) goto unknown;                     /* unprivileged */
+            wb = type == 1 ? 2 : type == 3 ? 1 : 0;
+        }
+    } else {
+        goto unknown;
+    }
+    if (rn == 31) {
+        error_report("jacket: no-ISV MMIO with SP as base, insn %#010x", insn);
+        return false;
+    }
+
+    uint64_t base = hvf_get_reg(cpu, rn);
+    uint64_t va = wb == 2 ? base : base + off;
+    int nreg = rt2 >= 0 ? 2 : 1;
+    for (int r = 0; r < nreg; r++) {
+        int t = r ? rt2 : rt;
+        uint64_t eva = va + (uint64_t)r * size;
+        uint64_t parts[2] = { 0, 0 };
+        int nparts = size == 16 ? 2 : 1, plen = size == 16 ? 8 : size;
+        if (!load) {
+            if (vec) {
+                parts[0] = jk_get_q_half(cpu, t, 0);
+                parts[1] = jk_get_q_half(cpu, t, 1);
+            } else {
+                parts[0] = hvf_get_reg(cpu, t);
+            }
+        }
+        for (int p = 0; p < nparts; p++) {
+            uint64_t ipa = fault_ipa + (eva + p * plen - fault_va);
+            if (load) {
+                address_space_read(as, ipa, MEMTXATTRS_UNSPECIFIED, &parts[p], plen);
+            } else {
+                address_space_write(as, ipa, MEMTXATTRS_UNSPECIFIED, &parts[p], plen);
+            }
+        }
+        if (load) {
+            if (vec) {
+                uint64_t lo = parts[0], hi = parts[1];
+                if (size < 8) lo &= (1ULL << (size * 8)) - 1;
+                jk_set_q(cpu, t, lo, size == 16 ? hi : 0);
+            } else {
+                uint64_t v = parts[0];
+                if (sign) {
+                    v = sextract64(v, 0, size * 8);
+                    if (sign32) v = (uint32_t)v;
+                }
+                hvf_set_reg(cpu, t, v);
+            }
+        }
+    }
+    if (wb) {
+        hvf_set_reg(cpu, rn, base + off);
+    }
+    return true;
+
+unknown:
+    error_report("jacket: no-ISV MMIO at va %#" PRIx64 " ipa %#" PRIx64 ": undecoded instruction %#010x",
+                 fault_va, fault_ipa, insn);
+    return false;
+}
+
 static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
 {
     CPUARMState *env = cpu_env(cpu);
@@ -2444,6 +2592,12 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
          * TODO: ISV will be 0 for SIMD or SVE accesses.
          * Inject the exception into the guest.
          */
+        if (!isv) {
+            if (jk_emulate_no_isv(cpu, excp->virtual_address, ipa)) {
+                advance_pc = true;
+                break;
+            }
+        }
         assert(isv);
 
         /*
