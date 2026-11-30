@@ -125,6 +125,11 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
     }
 
     flags = HV_MEMORY_READ | HV_MEMORY_EXEC | (writable ? HV_MEMORY_WRITE : 0);
+    if (memory_region_is_ram_device(area)) {
+        /* Device memory (a passed-through BAR): never executable. Mapping it with HV_MEMORY_EXEC is
+         * reported to panic the host (scottjg, 2026). */
+        flags &= ~HV_MEMORY_EXEC;
+    }
     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
 
     trace_hvf_vm_map(gpa, size, mem, flags,
