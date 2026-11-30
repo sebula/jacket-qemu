@@ -47,6 +47,7 @@ struct PCIForwardState {
      * each access going over the socket. direct-wc: map them write-combined. */
     uint32_t direct_bars;
     bool direct_wc;
+    bool posted_writes;         /* the server takes writes without answering them */
 #ifdef __APPLE__
     io_connect_t jk_conn;
 #endif
@@ -55,7 +56,7 @@ struct PCIForwardState {
 /* One request, one reply, both little-endian. */
 struct QEMU_PACKED fwd_req {
     uint8_t op;      /* 0 read, 1 write, 2 link (addr: target gen, value: retrain; reply: gen now),
-                      * 3 describe (reply: struct fwd_desc, not a u64) */
+                      * 3 describe (reply: struct fwd_desc, not a u64), 4 posted write (no reply) */
     uint8_t bar;
     uint8_t size;
     uint8_t pad[5];
@@ -67,7 +68,9 @@ struct QEMU_PACKED fwd_req {
 struct QEMU_PACKED fwd_desc {
     uint16_t vendor, device, subsys_vendor, subsys;
     uint32_t class_code;     /* base << 16 | sub << 8 | programming interface */
-    uint8_t revision, pad[3];
+    uint8_t revision;
+    uint8_t features;        /* bit 0: the server takes posted writes (op 4) */
+    uint8_t pad[2];
     uint64_t bar_size[6];    /* 0: no BAR here (or the upper half of a 64-bit one) */
     uint32_t bar_flags[6];   /* the BAR register's low bits: 1 I/O, 4 64-bit, 8 prefetchable */
 };
@@ -110,6 +113,16 @@ static uint64_t fwd_read(void *opaque, hwaddr addr, unsigned size)
 
 static void fwd_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
+    PCIForwardBar *b = opaque;
+
+    if (b->dev->posted_writes) {
+        /* Posted, as PCIe writes are: the server does them in order, and a later read waits behind them on
+         * the same socket. The vCPU does not wait for the round trip. */
+        struct fwd_req req = { .op = 4, .bar = b->index, .size = size,
+                               .addr = cpu_to_le64(addr), .value = cpu_to_le64(val) };
+        xfer(b->dev->io_fd, &req, sizeof(req), true);
+        return;
+    }
     forward(opaque, 1, addr, val, size);
 }
 
@@ -219,6 +232,7 @@ static void fwd_realize(PCIDevice *pdev, Error **errp)
     pci_config_set_vendor_id(pdev->config, le16_to_cpu(d.vendor));
     pci_config_set_device_id(pdev->config, le16_to_cpu(d.device));
     pci_config_set_revision(pdev->config, d.revision);
+    s->posted_writes = d.features & 1;
     pci_config_set_class(pdev->config, le32_to_cpu(d.class_code) >> 8);
     pci_config_set_prog_interface(pdev->config, le32_to_cpu(d.class_code) & 0xff);
     pci_set_word(pdev->config + PCI_SUBSYSTEM_VENDOR_ID, le16_to_cpu(d.subsys_vendor));
