@@ -36,6 +36,9 @@
 #include "hw/virtio/virtio-bus.h"
 #include "hw/virtio/virtio-access.h"
 #include "qemu/aio-wait.h"
+#ifdef __APPLE__
+bool hvf_discard_range(hwaddr gpa, void *host, size_t size);   /* accel/hvf/hvf-all.c */
+#endif
 
 #define BALLOON_PAGE_SIZE  (1 << VIRTIO_BALLOON_PFN_SHIFT)
 
@@ -390,6 +393,13 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
                 continue;
             }
 
+#ifdef __APPLE__
+            /* Jacket: under Apple's hypervisor, anonymous guest memory goes back to macOS this way. */
+            if (rb->fd < 0 && !qemu_ram_is_shared(rb) &&
+                hvf_discard_range(elem->in_addr[i], addr, size)) {
+                continue;
+            }
+#endif
             ram_block_discard_range(rb, ram_offset, size);
         }
 

@@ -9,3 +9,4 @@ CONFIG_VIRTIO_PCI=y         # virtio over PCI; also builds virtio-fs-mac (hw/vir
 CONFIG_VIRTIO_NET=y         # the guest's network (user-mode networking: SSH for Jacket's commands)
 CONFIG_VIRTIO_BLK=y         # the guest's disks: system, cloud-init seed, data
 CONFIG_VIRTIO_9P=y          # the old Mac-folder share, kept as a fallback (SHAREFS=9p)
+CONFIG_VIRTIO_BALLOON=y     # free page reporting: memory the guest no longer uses goes back to the Mac

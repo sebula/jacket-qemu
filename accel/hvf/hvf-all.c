@@ -302,3 +302,47 @@ static void hvf_type_init(void)
 }
 
 type_init(hvf_type_init);
+
+/*
+ * Jacket: give back to macOS a range of guest memory the guest reported free (virtio-balloon's free page
+ * reporting). Advice on the host mapping (MADV_FREE_REUSABLE, MADV_FREE) leaves pages the guest touched where they
+ * are: they stay in the guest's own mapping and on the process's footprint (seen 2026-12-01: 15 GB reported, none
+ * returned). So the range leaves the guest's mapping, gets fresh memory behind it (which frees the old pages), and
+ * is mapped again. The guest does not touch pages while it reports them, so nothing runs into the gap.
+ * Returns false when nothing was done (then the caller's ordinary way applies).
+ */
+bool hvf_discard_range(hwaddr gpa, void *host, size_t size);
+bool hvf_discard_range(hwaddr gpa, void *host, size_t size)
+{
+    static bool refused;
+    hv_return_t ret;
+
+    if (!hvf_enabled() || refused) {
+        return false;
+    }
+    ret = hv_vm_unmap(gpa, size);
+    if (ret != HV_SUCCESS) {
+        refused = true;             /* this macOS wants whole mappings: do not try again */
+        error_report("hvf: unmapping a part of guest memory to give it back: 0x%x; memory stays with the guest",
+                     ret);
+        return false;
+    }
+    if (mmap(host, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED) {
+        error_report("hvf: fresh memory for a range the guest gave back: %s", strerror(errno));
+    }
+    ret = hv_vm_map(host, gpa, size, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+    if (ret != HV_SUCCESS) {
+        error_report("hvf: mapping guest memory at 0x%" HWADDR_PRIx " again: 0x%x", gpa, ret);
+        abort();                    /* the guest would find a hole in its memory */
+    }
+    if (getenv("JACKET_DISCARD_LOG")) {
+        static uint64_t calls, bytes;
+        calls++;
+        bytes += size;
+        if (calls == 1 || (bytes >> 30) != ((bytes - size) >> 30)) {
+            fprintf(stderr, "given back: %" PRIu64 " ranges, %" PRIu64 " MB\n", calls, bytes >> 20);
+        }
+    }
+    return true;
+}
+

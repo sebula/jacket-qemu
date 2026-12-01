@@ -4195,7 +4195,20 @@ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
             if (qemu_ram_is_shared(rb) && rb->fd < 0) {
                 ret = madvise(host_startaddr, length, QEMU_MADV_REMOVE);
             } else {
+#ifdef __APPLE__
+                /*
+                 * Jacket: on macOS, MADV_DONTNEED keeps the pages and what is in them (they are only made
+                 * inactive), so memory the guest reported free stayed with QEMU. MADV_FREE_REUSABLE gives the
+                 * pages up (their contents may go, which is what discarding means) and takes them off the
+                 * process's footprint at once; MADV_FREE where that is refused.
+                 */
+                ret = madvise(host_startaddr, length, MADV_FREE_REUSABLE);
+                if (ret) {
+                    ret = madvise(host_startaddr, length, MADV_FREE);
+                }
+#else
                 ret = madvise(host_startaddr, length, QEMU_MADV_DONTNEED);
+#endif
             }
             if (ret) {
                 ret = -errno;
@@ -4226,6 +4239,17 @@ err:
 int ram_block_discard_range(RAMBlock *rb, uint64_t offset, size_t length)
 {
     int ret;
+
+#ifdef __APPLE__
+    /*
+     * Jacket: memory backed by a file descriptor is left alone on macOS. There is no hole punching here, and the
+     * one such block in a Jacket GPU machine is the window the card reads and writes directly: its pages must
+     * stay where they are even when the guest reports them free.
+     */
+    if (rb->fd >= 0) {
+        return 0;
+    }
+#endif
 
     ret = ram_block_discard_shared_range(rb, offset, length);
     if (ret) {
