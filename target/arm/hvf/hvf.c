@@ -2357,19 +2357,46 @@ static void jk_set_q(CPUState *cpu, int t, uint64_t lo, uint64_t hi)
     assert_hvf_ok(hv_vcpu_set_simd_fp_reg(cpu->accel->fd, HV_SIMD_FP_REG_Q0 + t, v));
 }
 
-static bool jk_emulate_no_isv(CPUState *cpu, uint64_t fault_va, uint64_t fault_ipa)
+void jk_debug_translate_why(CPUState *cs, vaddr addr);
+#define JK_NO_ISV_RETRY 2     /* nothing done: run the instruction again */
+static int jk_emulate_no_isv(CPUState *cpu, uint64_t fault_va, uint64_t fault_ipa)
 {
     ARMCPU *arm_cpu = ARM_CPU(cpu);
     CPUARMState *env = &arm_cpu->env;
     AddressSpace *as = cpu_get_address_space(cpu, ARMASIdx_NS);
     uint32_t insn = 0;
+    static __thread uint64_t retry_pc;
+    static __thread unsigned retries;
 
     cpu_synchronize_state(cpu);
     if (cpu_memory_rw_debug(cpu, env->pc, &insn, 4, false) != 0) {
+        /*
+         * The instruction's page is not mapped at this moment: the guest kernel takes pages away for a moment
+         * (NUMA balancing's hinting faults, migration, reclaim) and another processor can do that between the
+         * trap and this read. Run the instruction again: the guest takes its own fault on the fetch, maps the
+         * page, and the access traps here once more. Give up only if that never ends.
+         */
+        if (retry_pc != env->pc) {
+            retry_pc = env->pc;
+            retries = 0;
+        }
+        if (++retries <= 100000) {
+            if (retries == 1) {
+                static unsigned logged;
+                if (logged < 8) {
+                    logged++;
+                    jk_debug_translate_why(cpu, env->pc);
+                }
+            }
+            flush_cpu_state(cpu);
+            return JK_NO_ISV_RETRY;
+        }
         error_report("jacket: no-ISV MMIO at %#" PRIx64 ": cannot read the instruction at pc %#" PRIx64,
                      fault_va, env->pc);
+        jk_debug_translate_why(cpu, env->pc);
         return false;
     }
+    retries = 0;
     flush_cpu_state(cpu);
 
     int rt = insn & 31, rn = (insn >> 5) & 31, rt2 = -1;
@@ -2593,8 +2620,9 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
          * Inject the exception into the guest.
          */
         if (!isv) {
-            if (jk_emulate_no_isv(cpu, excp->virtual_address, ipa)) {
-                advance_pc = true;
+            int done = jk_emulate_no_isv(cpu, excp->virtual_address, ipa);
+            if (done) {
+                advance_pc = done != JK_NO_ISV_RETRY;
                 break;
             }
         }

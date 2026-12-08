@@ -4118,6 +4118,32 @@ static bool arm_cpu_get_phys_addr(CPUARMState *env, vaddr addr,
     return ok;
 }
 
+/* Jacket: says why a debug translation fails (used when an instruction cannot be read for MMIO emulation). */
+#include "qemu/error-report.h"
+void jk_debug_translate_why(CPUState *cs, vaddr addr);
+void jk_debug_translate_why(CPUState *cs, vaddr addr)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    CPUARMState *env = &cpu->env;
+    ARMMMUIdx mmu_idx = arm_mmu_idx(env);
+    S1Translate ptw = {
+        .in_mmu_idx = mmu_idx,
+        .in_space = arm_mmu_idx_to_security_space(env, mmu_idx),
+        .in_debug = true,
+        .in_at = true,
+        .in_prot_check = 0,
+    };
+    GetPhysAddrResult res = {};
+    ARMMMUFaultInfo fi = {};
+    bool ok = get_phys_addr_gpc(env, &ptw, addr, MMU_DATA_LOAD, 0, &res, &fi);
+    error_report("jacket: translate %#" PRIx64 ": ok %d mmu_idx %#x el %d fault type %d level %d stage2 %d s1ptw %d "
+                 "pa %#" PRIx64 " tcr %#" PRIx64 " ttbr0 %#" PRIx64 " ttbr1 %#" PRIx64 " sctlr %#" PRIx64
+                 " pstate %#x",
+                 (uint64_t)addr, ok, mmu_idx, arm_current_el(env), fi.type, fi.level, fi.stage2, fi.s1ptw,
+                 (uint64_t)res.f.phys_addr, (uint64_t)env->cp15.tcr_el[1], (uint64_t)env->cp15.ttbr0_el[1],
+                 (uint64_t)env->cp15.ttbr1_el[1], (uint64_t)env->cp15.sctlr_el[1], (unsigned)env->pstate);
+}
+
 bool arm_cpu_translate_for_debug(CPUState *cs, vaddr addr,
                                  TranslateForDebugResult *result)
 {
