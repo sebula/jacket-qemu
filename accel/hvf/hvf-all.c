@@ -21,8 +21,16 @@
 #include "hw/core/cpu.h"
 #include "hw/core/boards.h"
 #include "trace.h"
+#include "qemu/thread.h"
+#include "qemu/rcu.h"
+#include "system/ramblock.h"
+#include "system/ramlist.h"
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 
 bool hvf_allowed;
+void hvf_start_host_map_sweep(void);    /* Jacket: below */
 bool hvf_kernel_irqchip;
 bool hvf_nested_virt;
 static bool hvf_kernel_irqchip_override;
@@ -231,6 +239,7 @@ static int hvf_accel_init(AccelState *as, MachineState *ms)
 
     hvf_state = s;
     memory_listener_register(&hvf_memory_listener, &address_space_memory);
+    hvf_start_host_map_sweep();         /* Jacket: see below; it first waits, so RAM is in place by then */
 
     return hvf_arch_init();
 }
@@ -303,6 +312,8 @@ static void hvf_type_init(void)
 
 type_init(hvf_type_init);
 
+static QemuMutex hvf_host_map_lock;     /* QEMU's own mapping of guest memory: changed by one thread at a time */
+
 /*
  * Jacket: give back to macOS a range of guest memory the guest reported free (virtio-balloon's free page
  * reporting). Advice on the host mapping (MADV_FREE_REUSABLE, MADV_FREE) leaves pages the guest touched where they
@@ -320,6 +331,7 @@ bool hvf_discard_range(hwaddr gpa, void *host, size_t size)
     if (!hvf_enabled() || refused) {
         return false;
     }
+    QEMU_LOCK_GUARD(&hvf_host_map_lock);
     ret = hv_vm_unmap(gpa, size);
     if (ret != HV_SUCCESS) {
         refused = true;             /* this macOS wants whole mappings: do not try again */
@@ -346,3 +358,147 @@ bool hvf_discard_range(hwaddr gpa, void *host, size_t size)
     return true;
 }
 
+/*
+ * Jacket: macOS charges a page of guest memory to QEMU once for every page table that maps it: the guest's own
+ * (Apple's hypervisor) and QEMU's, which maps a page once QEMU has read or written it (a virtio disk read, a network
+ * buffer). Such a page counts twice in QEMU's footprint, which is what Activity Monitor shows, though it is one page
+ * of the Mac's memory; compressed, it counts twice as compressed. Seen 2026-12-09: 4.4 GB of QEMU's 16.8 GB, after
+ * 60 GB of disk reads in 3 hours. So every JACKET_HOST_MAP_SWEEP seconds (default 30; 0: never), QEMU's mapping of
+ * its anonymous guest memory is replaced, one map entry at a time, by a new mapping of the same memory (a memory
+ * entry for it, mapped over it with VM_FLAGS_OVERWRITE). That drops QEMU's page table entries and nothing else: the
+ * pages, their contents and the guest's mapping stay. It is atomic, so a QEMU thread touching the memory meanwhile
+ * just faults the page in again (and it then counts twice again, until the next sweep).
+ */
+typedef struct {
+    uint8_t *host;
+    size_t size;
+} HvfHostRange;
+
+static int hvf_sweep_collect(RAMBlock *rb, void *opaque)
+{
+    GArray *ranges = opaque;
+    HvfHostRange r = { qemu_ram_get_host_addr(rb), qemu_ram_get_used_length(rb) };
+
+    /* file-backed blocks (the card's window, shared memory) are other processes' memory too: left alone */
+    if (qemu_ram_get_fd(rb) < 0 && !qemu_ram_is_shared(rb) && r.host && r.size) {
+        g_array_append_val(ranges, r);
+    }
+    return 0;
+}
+
+/* Maps the memory at [addr, addr + size) over itself; returns how much it did (0: nothing, stop). */
+static mach_vm_size_t hvf_remap_over_itself(mach_vm_address_t addr, mach_vm_size_t size, vm_prot_t prot,
+                                            vm_inherit_t inherit)
+{
+    memory_object_size_t esize = size;
+    mach_port_t entry = MACH_PORT_NULL;
+    mach_vm_address_t at = addr;
+    kern_return_t kr;
+
+    kr = mach_make_memory_entry_64(mach_task_self(), &esize, addr, prot, &entry, MACH_PORT_NULL);
+    if (kr != KERN_SUCCESS || esize == 0) {
+        return 0;
+    }
+    if (esize > size) {
+        esize = size;
+    }
+    kr = mach_vm_map(mach_task_self(), &at, esize, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, entry, 0, FALSE,
+                     prot, prot, inherit);  /* no more than the memory entry carries */
+    mach_port_deallocate(mach_task_self(), entry);
+    if (kr != KERN_SUCCESS) {
+        /* VM_FLAGS_OVERWRITE replaces in one step: on failure the old mapping is still there */
+        error_report("hvf: mapping guest memory at %p over itself: 0x%x", (void *)(uintptr_t)addr, kr);
+        return 0;
+    }
+    return esize;
+}
+
+static void hvf_sweep_range(uint8_t *start, size_t len, uint64_t *entries)
+{
+    mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)start;
+    mach_vm_address_t end = addr + len;
+
+    while (addr < end) {
+        mach_vm_address_t raddr = addr;
+        mach_vm_size_t rsize = 0, n;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object_name = MACH_PORT_NULL;
+
+        QEMU_LOCK_GUARD(&hvf_host_map_lock);
+        if (mach_vm_region(mach_task_self(), &raddr, &rsize, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                           &count, &object_name) != KERN_SUCCESS || raddr >= end) {
+            return;
+        }
+        if (raddr < addr) {             /* the entry began before: only its part from addr on */
+            rsize -= addr - raddr;
+            raddr = addr;
+        }
+        if (raddr + rsize > end) {
+            rsize = end - raddr;
+        }
+        if (info.protection & VM_PROT_READ) {
+            n = hvf_remap_over_itself(raddr, rsize, info.protection, info.inheritance);
+            if (n) {
+                (*entries)++;
+                rsize = n;
+            }
+        }
+        addr = raddr + rsize;
+    }
+}
+
+static uint64_t hvf_footprint(void)
+{
+    struct rusage_info_v4 ri;
+
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri)) {
+        return 0;
+    }
+    return ri.ri_phys_footprint;
+}
+
+static void *hvf_sweep_thread(void *opaque)
+{
+    unsigned seconds = GPOINTER_TO_UINT(opaque);
+    bool log = getenv("JACKET_DISCARD_LOG");
+
+    rcu_register_thread();
+    for (;;) {
+        g_autoptr(GArray) ranges = g_array_new(FALSE, FALSE, sizeof(HvfHostRange));
+        uint64_t entries = 0, before, t0;
+
+        g_usleep((gulong)seconds * G_USEC_PER_SEC);
+        qemu_ram_foreach_block(hvf_sweep_collect, ranges);    /* guest RAM blocks are not removed while running */
+        before = hvf_footprint();
+        t0 = g_get_monotonic_time();
+        for (guint i = 0; i < ranges->len; i++) {
+            HvfHostRange *r = &g_array_index(ranges, HvfHostRange, i);
+            hvf_sweep_range(r->host, r->size, &entries);
+        }
+        if (log) {
+            fprintf(stderr, "QEMU's mapping of guest memory redone: %" PRIu64 " entries in %" PRIu64
+                    " ms, footprint %" PRIu64 " -> %" PRIu64 " MB\n", entries,
+                    (uint64_t)(g_get_monotonic_time() - t0) / 1000, before >> 20, hvf_footprint() >> 20);
+        }
+    }
+    return NULL;
+}
+
+static void __attribute__((constructor)) hvf_host_map_lock_init(void)
+{
+    qemu_mutex_init(&hvf_host_map_lock);
+}
+
+void hvf_start_host_map_sweep(void)
+{
+    static QemuThread thread;
+    const char *env = getenv("JACKET_HOST_MAP_SWEEP");
+    unsigned seconds = env ? (unsigned)atoi(env) : 30;
+
+    if (seconds == 0) {
+        return;
+    }
+    qemu_thread_create(&thread, "hvf-host-map", hvf_sweep_thread, GUINT_TO_POINTER(seconds),
+                       QEMU_THREAD_DETACHED);
+}
