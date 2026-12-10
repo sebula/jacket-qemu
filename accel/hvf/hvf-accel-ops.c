@@ -59,6 +59,7 @@
 #include "system/hvf.h"
 #include "system/hvf_int.h"
 #include <mach/mach_time.h>
+#include <pthread/qos.h>
 
 HVFState *hvf_state;
 
@@ -159,6 +160,15 @@ static void *hvf_cpu_thread_fn(void *arg)
     assert(hvf_enabled());
 
     rcu_register_thread();
+
+    /*
+     * Jacket: the guest's CPUs at macOS's top class (as for a game's own threads), so under load from the Mac they
+     * keep the performance cores rather than sharing them with the Mac's ordinary work. JACKET_VCPU_QOS=0 leaves
+     * the default class.
+     */
+    if (g_strcmp0(g_getenv("JACKET_VCPU_QOS"), "0") != 0) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
 
     bql_lock();
     qemu_thread_get_self(cpu->thread);
