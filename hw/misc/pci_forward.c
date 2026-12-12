@@ -48,6 +48,15 @@ struct PCIForwardState {
     uint32_t direct_bars;
     bool direct_wc;
     bool posted_writes;         /* the server takes writes without answering them */
+    /* Jacket: answers the server sent ahead (op 5). A 4-byte BAR 0 read's reply may carry the values of other
+     * registers the server holds a copy of (a card's interrupt registers, which its driver reads one by one on
+     * every interrupt); the guest's next read of each is answered here, once per entry, with no round trip.
+     * A guest write to BAR 0 ends them, and so does their age (2 ms). */
+    bool ahead_reads;
+    struct { uint32_t addr, value; } ahead[32];
+    unsigned ahead_n;
+    uint32_t ahead_left;        /* bit i: entry i not used yet */
+    uint64_t ahead_at;
     /* Jacket: the request socket's own lock. With JACKET_FWD_UNLOCKED=1 a vCPU lets go of QEMU's big lock while
      * its access goes over the socket (a card read through TinyGPU takes tens of microseconds), so the main loop
      * (the interrupt line) and the other vCPUs go on meanwhile. JACKET_FWD_STATS=1 prints the reads' times. */
@@ -62,7 +71,8 @@ struct PCIForwardState {
 /* One request, one reply, both little-endian. */
 struct QEMU_PACKED fwd_req {
     uint8_t op;      /* 0 read, 1 write, 2 link (addr: target gen, value: retrain; reply: gen now),
-                      * 3 describe (reply: struct fwd_desc, not a u64), 4 posted write (no reply) */
+                      * 3 describe (reply: struct fwd_desc, not a u64), 4 posted write (no reply),
+                      * 5 read with answers sent ahead (reply: struct fwd_ahead_head, then its entries) */
     uint8_t bar;
     uint8_t size;
     uint8_t pad[5];
@@ -75,7 +85,7 @@ struct QEMU_PACKED fwd_desc {
     uint16_t vendor, device, subsys_vendor, subsys;
     uint32_t class_code;     /* base << 16 | sub << 8 | programming interface */
     uint8_t revision;
-    uint8_t features;        /* bit 0: the server takes posted writes (op 4) */
+    uint8_t features;        /* bit 0: the server takes posted writes (op 4); bit 1: it answers op 5 */
     uint8_t pad[2];
     uint64_t bar_size[6];    /* 0: no BAR here (or the upper half of a 64-bit one) */
     uint32_t bar_flags[6];   /* the BAR register's low bits: 1 I/O, 4 64-bit, 8 prefetchable */
@@ -111,6 +121,59 @@ static uint64_t forward(PCIForwardBar *b, int op, hwaddr addr, uint64_t val,
         return ~0ULL;   /* what a bus returns when nothing answers */
     }
     return le64_to_cpu(reply);
+}
+
+/* Jacket: op 5's reply: the value asked for, then n more answers (address in BAR 0, value). */
+struct QEMU_PACKED fwd_ahead_head {
+    uint64_t value;
+    uint32_t n, pad;
+};
+
+/* With the socket's lock held: an answer sent ahead for this register, if one is left. */
+static bool ahead_take(PCIForwardState *s, hwaddr addr, uint64_t *v)
+{
+    if (!s->ahead_left) {
+        return false;
+    }
+    if (get_clock() - s->ahead_at > 2 * 1000 * 1000) {
+        s->ahead_left = 0;
+        return false;
+    }
+    for (unsigned i = 0; i < s->ahead_n; i++) {
+        if ((s->ahead_left & (1u << i)) && s->ahead[i].addr == addr) {
+            s->ahead_left &= ~(1u << i);
+            *v = s->ahead[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* With the socket's lock held: a 4-byte BAR 0 read whose reply may carry more answers. */
+static uint64_t forward_ahead(PCIForwardBar *b, hwaddr addr)
+{
+    PCIForwardState *s = b->dev;
+    struct fwd_req req = { .op = 5, .bar = b->index, .size = 4, .addr = cpu_to_le64(addr) };
+    struct fwd_ahead_head h;
+    uint32_t more[2 * 64];
+
+    if (!xfer(s->io_fd, &req, sizeof(req), true) || !xfer(s->io_fd, &h, sizeof(h), false)) {
+        return ~0ULL;
+    }
+    unsigned n = le32_to_cpu(h.n);
+    if (n > 64 || (n && !xfer(s->io_fd, more, 8 * n, false))) {
+        return ~0ULL;
+    }
+    if (n) {                    /* a new set replaces what is left of the last one */
+        s->ahead_n = MIN(n, ARRAY_SIZE(s->ahead));
+        for (unsigned i = 0; i < s->ahead_n; i++) {
+            s->ahead[i].addr = le32_to_cpu(more[2 * i]);
+            s->ahead[i].value = le32_to_cpu(more[2 * i + 1]);
+        }
+        s->ahead_left = s->ahead_n == 32 ? ~0u : (1u << s->ahead_n) - 1;
+        s->ahead_at = get_clock();
+    }
+    return le64_to_cpu(h.value);
 }
 
 /* Jacket: around one access: let go of the big lock if asked to, take the socket's lock. */
@@ -181,7 +244,12 @@ static uint64_t fwd_read(void *opaque, hwaddr addr, unsigned size)
     PCIForwardState *s = b->dev;
     bool dropped = fwd_begin(s);
     uint64_t t0 = s->stats ? get_clock() : 0;
-    uint64_t v = forward(b, 0, addr, 0, size);
+    uint64_t v;
+    if (!s->ahead_reads || b->index != 0 || size != 4) {
+        v = forward(b, 0, addr, 0, size);
+    } else if (!ahead_take(s, addr, &v)) {
+        v = forward_ahead(b, addr);
+    }
     if (s->stats) {
         fwd_trace(s, t0, true, b->index, addr, v);
         fwd_stats(s, t0, true);
@@ -197,6 +265,9 @@ static void fwd_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     bool dropped = fwd_begin(s);
     uint64_t t0 = s->stats ? get_clock() : 0;
 
+    if (b->index == 0) {
+        s->ahead_left = 0;      /* the write may change what those registers read as */
+    }
     if (s->posted_writes) {
         /* Posted, as PCIe writes are: the server does them in order, and a later read waits behind them on
          * the same socket. The vCPU does not wait for the round trip. */
@@ -328,6 +399,7 @@ static void fwd_realize(PCIDevice *pdev, Error **errp)
     pci_config_set_device_id(pdev->config, le16_to_cpu(d.device));
     pci_config_set_revision(pdev->config, d.revision);
     s->posted_writes = d.features & 1;
+    s->ahead_reads = (d.features & 2) && g_strcmp0(g_getenv("JACKET_FWD_AHEAD"), "0") != 0;
     pci_config_set_class(pdev->config, le32_to_cpu(d.class_code) >> 8);
     pci_config_set_prog_interface(pdev->config, le32_to_cpu(d.class_code) & 0xff);
     pci_set_word(pdev->config + PCI_SUBSYSTEM_VENDOR_ID, le16_to_cpu(d.subsys_vendor));
