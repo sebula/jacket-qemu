@@ -48,6 +48,12 @@ struct PCIForwardState {
     uint32_t direct_bars;
     bool direct_wc;
     bool posted_writes;         /* the server takes writes without answering them */
+    /* Jacket: the request socket's own lock. With JACKET_FWD_UNLOCKED=1 a vCPU lets go of QEMU's big lock while
+     * its access goes over the socket (a card read through TinyGPU takes tens of microseconds), so the main loop
+     * (the interrupt line) and the other vCPUs go on meanwhile. JACKET_FWD_STATS=1 prints the reads' times. */
+    QemuMutex io_lock;
+    bool unlocked_io, stats;
+    uint64_t st_reads, st_ns, st_max, st_writes, st_t0;
 #ifdef __APPLE__
     io_connect_t jk_conn;
 #endif
@@ -92,6 +98,7 @@ static bool xfer(int fd, void *buf, size_t len, bool out)
     return true;
 }
 
+/* With the socket's lock held. */
 static uint64_t forward(PCIForwardBar *b, int op, hwaddr addr, uint64_t val,
                         unsigned size)
 {
@@ -106,24 +113,104 @@ static uint64_t forward(PCIForwardBar *b, int op, hwaddr addr, uint64_t val,
     return le64_to_cpu(reply);
 }
 
+/* Jacket: around one access: let go of the big lock if asked to, take the socket's lock. */
+static bool fwd_begin(PCIForwardState *s)
+{
+    bool dropped = s->unlocked_io && bql_locked();
+    if (dropped) {
+        bql_unlock();
+    }
+    qemu_mutex_lock(&s->io_lock);
+    return dropped;
+}
+
+static void fwd_end(PCIForwardState *s, bool dropped)
+{
+    qemu_mutex_unlock(&s->io_lock);
+    if (dropped) {
+        bql_lock();
+    }
+}
+
+static void fwd_stats(PCIForwardState *s, uint64_t t0, bool read)
+{
+    uint64_t now = get_clock(), d = now - t0;
+    if (read) {
+        s->st_reads++;
+        s->st_ns += d;
+        s->st_max = MAX(s->st_max, d);
+    } else {
+        s->st_writes++;
+    }
+    if (!s->st_t0) {
+        s->st_t0 = now;
+    } else if (now - s->st_t0 >= 10 * NANOSECONDS_PER_SECOND) {
+        fprintf(stderr, "Jacket: pci-forward 10 s: %llu reads, avg %.1f us, max %.1f us; %llu writes%s\n",
+                (unsigned long long)s->st_reads, s->st_reads ? s->st_ns / 1e3 / s->st_reads : 0.0,
+                s->st_max / 1e3, (unsigned long long)s->st_writes, s->unlocked_io ? " (big lock let go)" : "");
+        s->st_reads = s->st_ns = s->st_max = s->st_writes = 0;
+        s->st_t0 = now;
+    }
+}
+
+/* JACKET_FWD_STATS=1 and the file /tmp/jacket-fwd-trace present: every access, with its time, to that file. */
+static void fwd_trace(PCIForwardState *s, uint64_t t0, bool read, int bar, hwaddr addr, uint64_t v)
+{
+    static FILE *f;
+    static uint64_t checked;
+    uint64_t now = get_clock();
+    if (now - checked > 100 * 1000 * 1000) {          /* look for the file every 100 ms */
+        checked = now;
+        bool want = access("/tmp/jacket-fwd-trace", F_OK) == 0;
+        if (want && !f) {
+            f = fopen("/tmp/jacket-fwd-trace.log", "w");
+        } else if (!want && f) {
+            fclose(f);
+            f = NULL;
+        }
+    }
+    if (f) {
+        fprintf(f, "%.1f %s %d 0x%llx %.1f 0x%llx\n", t0 / 1e3, read ? "R" : "W", bar,
+                (unsigned long long)addr, (now - t0) / 1e3, (unsigned long long)v);
+    }
+}
+
 static uint64_t fwd_read(void *opaque, hwaddr addr, unsigned size)
 {
-    return forward(opaque, 0, addr, 0, size);
+    PCIForwardBar *b = opaque;
+    PCIForwardState *s = b->dev;
+    bool dropped = fwd_begin(s);
+    uint64_t t0 = s->stats ? get_clock() : 0;
+    uint64_t v = forward(b, 0, addr, 0, size);
+    if (s->stats) {
+        fwd_trace(s, t0, true, b->index, addr, v);
+        fwd_stats(s, t0, true);
+    }
+    fwd_end(s, dropped);
+    return v;
 }
 
 static void fwd_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     PCIForwardBar *b = opaque;
+    PCIForwardState *s = b->dev;
+    bool dropped = fwd_begin(s);
+    uint64_t t0 = s->stats ? get_clock() : 0;
 
-    if (b->dev->posted_writes) {
+    if (s->posted_writes) {
         /* Posted, as PCIe writes are: the server does them in order, and a later read waits behind them on
          * the same socket. The vCPU does not wait for the round trip. */
         struct fwd_req req = { .op = 4, .bar = b->index, .size = size,
                                .addr = cpu_to_le64(addr), .value = cpu_to_le64(val) };
-        xfer(b->dev->io_fd, &req, sizeof(req), true);
-        return;
+        xfer(s->io_fd, &req, sizeof(req), true);
+    } else {
+        forward(b, 1, addr, val, size);
     }
-    forward(opaque, 1, addr, val, size);
+    if (s->stats) {
+        fwd_trace(s, t0, false, b->index, addr, val);
+        fwd_stats(s, t0, false);
+    }
+    fwd_end(s, dropped);
 }
 
 static const MemoryRegionOps fwd_ops = {
@@ -143,6 +230,11 @@ static void fwd_irq_ready(void *opaque)
     if (read(s->irq_fd, &level, 1) != 1) {
         qemu_set_fd_handler(s->irq_fd, NULL, NULL, NULL);
         return;
+    }
+    if (s->stats) {                                   /* the line's changes in the trace too (L) */
+        qemu_mutex_lock(&s->io_lock);
+        fwd_trace(s, get_clock(), false, 9, level, 0);
+        qemu_mutex_unlock(&s->io_lock);
     }
     pci_set_irq(&s->pdev, level ? 1 : 0);
 }
@@ -213,6 +305,9 @@ static void fwd_realize(PCIDevice *pdev, Error **errp)
         error_setg(errp, "pci-forward: the 'socket' property is required");
         return;
     }
+    qemu_mutex_init(&s->io_lock);
+    s->unlocked_io = g_strcmp0(g_getenv("JACKET_FWD_UNLOCKED"), "1") == 0;
+    s->stats = g_strcmp0(g_getenv("JACKET_FWD_STATS"), "1") == 0;
     s->io_fd = fwd_connect(s->path, errp);
     if (s->io_fd < 0) {
         return;
@@ -280,6 +375,10 @@ static void fwd_realize(PCIDevice *pdev, Error **errp)
 #endif
         } else {
             memory_region_init_io(&s->bar[i].mr, OBJECT(s), &fwd_ops, &s->bar[i], name, size);
+            if (s->unlocked_io) {
+                /* Two vCPUs may now be in it at once (the socket's lock orders them): no re-entrancy guard. */
+                memory_region_enable_lockless_io(&s->bar[i].mr);
+            }
         }
         pci_register_bar(pdev, i, PCI_BASE_ADDRESS_SPACE_MEMORY |
                          (flags & PCI_BASE_ADDRESS_MEM_TYPE_64) | (flags & PCI_BASE_ADDRESS_MEM_PREFETCH),
@@ -335,7 +434,10 @@ static void jk_rp_write_config(PCIDevice *d, uint32_t addr, uint32_t val, int le
     unsigned target = pci_get_word(cfg + PCI_EXP_LNKCTL2) & PCI_EXP_LNKCTL2_TLS;
     struct fwd_req req = { .op = 2, .addr = cpu_to_le64(target), .value = cpu_to_le64(1) };
     uint64_t now = 0;
-    if (!xfer(s->io_fd, &req, sizeof(req), true) || !xfer(s->io_fd, &now, sizeof(now), false)) {
+    qemu_mutex_lock(&s->io_lock);
+    bool ok = xfer(s->io_fd, &req, sizeof(req), true) && xfer(s->io_fd, &now, sizeof(now), false);
+    qemu_mutex_unlock(&s->io_lock);
+    if (!ok) {
         return;
     }
     now = le64_to_cpu(now);
