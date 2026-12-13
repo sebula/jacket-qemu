@@ -1479,6 +1479,29 @@ int hvf_arch_init_vcpu(CPUState *cpu)
                               arm_cpu->mp_affinity);
     assert_hvf_ok(ret);
 
+    /*
+     * Jacket: x86 memory ordering (TSO) in hardware for this vCPU, with JACKET_HVF_TSO=1 in QEMU's environment.
+     * Apple's CPUs can keep the order of memory writes that x86 guarantees; Hypervisor.framework exposes the
+     * switch as ACTLR_EL1.EnTSO (bit 1, macOS 15 on). With it on, an x86 emulator in the guest (FEX) needs no
+     * atomic instruction for each load and store. The guest's kernel does not write ACTLR_EL1, and QEMU does
+     * not sync it, so the bit stays as set here. The whole guest then runs with this ordering.
+     */
+    if (g_strcmp0(g_getenv("JACKET_HVF_TSO"), "1") == 0) {
+        if (__builtin_available(macOS 15.0, *)) {
+            uint64_t actlr = 0;
+            ret = hv_vcpu_set_sys_reg(cpu->accel->fd, HV_SYS_REG_ACTLR_EL1, 1ULL << 1);
+            if (ret == HV_SUCCESS) {
+                hv_vcpu_get_sys_reg(cpu->accel->fd, HV_SYS_REG_ACTLR_EL1, &actlr);
+            }
+            if (cpu->cpu_index == 0) {
+                error_report("Jacket: hardware TSO %s (ACTLR_EL1 = 0x%llx, set returned 0x%x)",
+                             (actlr & 2) ? "on" : "NOT on", (unsigned long long)actlr, (unsigned)ret);
+            }
+        } else if (cpu->cpu_index == 0) {
+            error_report("Jacket: hardware TSO needs macOS 15 or later");
+        }
+    }
+
     pfr = GET_IDREG(&arm_cpu->isar, ID_AA64PFR0);
     pfr |= env->gicv3state ? (1 << 24) : 0;
     ret = hv_vcpu_set_sys_reg(cpu->accel->fd, HV_SYS_REG_ID_AA64PFR0_EL1, pfr);
