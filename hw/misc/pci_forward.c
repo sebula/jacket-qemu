@@ -17,6 +17,7 @@
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/pcie.h"
+#include "hw/pci/msi.h"
 #include "hw/pci/pci_bridge.h"
 #ifdef __APPLE__
 #include <IOKit/IOKitLib.h>
@@ -47,6 +48,7 @@ struct PCIForwardState {
      * each access going over the socket. direct-wc: map them write-combined. */
     uint32_t direct_bars;
     bool direct_wc;
+    bool msi;                   /* Jacket: offer the guest MSI; the server sends one pulse per card interrupt */
     bool posted_writes;         /* the server takes writes without answering them */
     /* Jacket: answers the server sent ahead (op 5). A 4-byte BAR 0 read's reply may carry the values of other
      * registers the server holds a copy of (a card's interrupt registers, which its driver reads one by one on
@@ -307,6 +309,22 @@ static void fwd_irq_ready(void *opaque)
         fwd_trace(s, get_clock(), false, 9, level, 0);
         qemu_mutex_unlock(&s->io_lock);
     }
+    /* Jacket: with MSI on in the guest, each rise is one message (the server pulses: 1 then 0 per card
+     * interrupt, as with BAR 0 mapped straight in it cannot see the guest's handler to lower a line). */
+    if (s->msi && g_getenv("JACKET_FWD_MSI_DEBUG")) {
+        static int n;
+        if (n++ < 40) {
+            fprintf(stderr, "pci-forward: line %d, MSI %s, bus master %d\n", level,
+                    msi_enabled(&s->pdev) ? "on" : "off",
+                    !!(pci_get_word(s->pdev.config + PCI_COMMAND) & PCI_COMMAND_MASTER));
+        }
+    }
+    if (s->msi && msi_enabled(&s->pdev)) {
+        if (level) {
+            msi_notify(&s->pdev, 0);
+        }
+        return;
+    }
     pci_set_irq(&s->pdev, level ? 1 : 0);
 }
 
@@ -406,6 +424,9 @@ static void fwd_realize(PCIDevice *pdev, Error **errp)
     pci_set_word(pdev->config + PCI_SUBSYSTEM_ID, le16_to_cpu(d.subsys));
 
     pci_config_set_interrupt_pin(pdev->config, 1);
+    if (s->msi && msi_init(pdev, 0x60, 1, true, false, errp) < 0) {   /* Jacket: one vector, 64-bit */
+        return;
+    }
     /* Behind a PCIe port, be a PCIe endpoint with the card's own link capability (Gen4 x16), so the
      * guest's driver finds a PCIe port above the card and can learn the host's speed. */
     if (pci_is_express(pdev)) {
@@ -465,6 +486,7 @@ static void fwd_exit(PCIDevice *pdev)
     if (pci_is_express(pdev)) {
         pcie_cap_exit(pdev);
     }
+    msi_uninit(pdev);
 #ifdef __APPLE__
     if (s->jk_conn) {
         IOServiceClose(s->jk_conn);     /* the mappings go with the connection */
@@ -536,6 +558,7 @@ static const Property fwd_properties[] = {
     DEFINE_PROP_UINT8("revision", PCIForwardState, revision, 0),
     DEFINE_PROP_UINT32("direct-bars", PCIForwardState, direct_bars, 0),
     DEFINE_PROP_BOOL("direct-wc", PCIForwardState, direct_wc, false),
+    DEFINE_PROP_BOOL("msi", PCIForwardState, msi, false),
 };
 
 /* A hybrid device is conventional PCI unless it says otherwise before it is registered (as virtio-pci
