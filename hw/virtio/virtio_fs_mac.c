@@ -11,6 +11,11 @@
  *
  *   -device virtio-fs-mac-pci,path=/Users,tag=macfs      (guest: mount -t virtiofs macfs /Users)
  *
+ * reserve=<name>: that name at the top of the share is the guest's own, not the Mac's: it shows as an empty
+ * folder (a fresh one of QEMU's) the guest mounts its own files on, and the Mac's entry of that name is not
+ * shown. Jacket shares the Mac's /Volumes with reserve=Jacket: the Mac's drives at their own paths in the guest,
+ * while /Volumes/Jacket stays the guest's own disk (which the Mac sees as /Volumes/Jacket).
+ *
  * Requests are handled one at a time, in the main loop. Not handled (answered ENOSYS, which the guest copes
  * with): extended attributes, locks, fallocate, lseek, copy_file_range, ioctl, poll, DAX.
  *
@@ -47,7 +52,8 @@ typedef struct FSHandle {
 
 struct VirtIOFSMac {
     VirtIODevice parent_obj;
-    char *path, *tag;
+    char *path, *tag, *reserve;
+    char *reserve_dir;   /* the empty folder the reserved name shows */
     uint32_t timeout;
     VirtQueue *hiprio, *req;
     GHashTable *nodes;   /* id -> FSNode */
@@ -211,8 +217,11 @@ static void free_handle(gpointer p)
     g_free(h);
 }
 
-static char *child(FSNode *dir, const char *name)
+static char *child(VirtIOFSMac *s, FSNode *dir, const char *name)
 {
+    if (s->reserve_dir && dir->id == FUSE_ROOT_ID && !strcmp(name, s->reserve)) {
+        return g_strdup(s->reserve_dir);
+    }
     return g_build_filename(dir->path, name, NULL);
 }
 
@@ -289,7 +298,7 @@ static int handle(VirtIOFSMac *s, struct fuse_in_header *h, const void *in, size
 
     switch (h->opcode) {
     case FUSE_LOOKUP: {
-        g_autofree char *p = child(node, in);
+        g_autofree char *p = child(s, node, in);
         REPLY(struct fuse_entry_out);
         return entry_for(s, p, r);
     }
@@ -353,7 +362,7 @@ static int handle(VirtIOFSMac *s, struct fuse_in_header *h, const void *in, size
     }
     case FUSE_SYMLINK: {
         const char *name = in, *target = name + strlen(name) + 1;
-        g_autofree char *p = child(node, name);
+        g_autofree char *p = child(s, node, name);
         if (symlink(target, p) < 0) {
             return -lx_errno(errno);
         }
@@ -362,7 +371,7 @@ static int handle(VirtIOFSMac *s, struct fuse_in_header *h, const void *in, size
     }
     case FUSE_MKNOD: {
         NEED(struct fuse_mknod_in);
-        g_autofree char *p = child(node, (const char *)(a + 1));
+        g_autofree char *p = child(s, node, (const char *)(a + 1));
         int rc = S_ISREG(a->mode) ? (close(open(p, O_CREAT | O_EXCL | O_WRONLY, a->mode & 07777)) , 0)
                : S_ISFIFO(a->mode) ? mkfifo(p, a->mode & 07777) : (errno = EPERM, -1);
         if (rc < 0) {
@@ -373,7 +382,7 @@ static int handle(VirtIOFSMac *s, struct fuse_in_header *h, const void *in, size
     }
     case FUSE_MKDIR: {
         NEED(struct fuse_mkdir_in);
-        g_autofree char *p = child(node, (const char *)(a + 1));
+        g_autofree char *p = child(s, node, (const char *)(a + 1));
         if (mkdir(p, a->mode & 07777) < 0) {
             return -lx_errno(errno);
         }
@@ -381,11 +390,11 @@ static int handle(VirtIOFSMac *s, struct fuse_in_header *h, const void *in, size
         return entry_for(s, p, r);
     }
     case FUSE_UNLINK: {
-        g_autofree char *p = child(node, in);
+        g_autofree char *p = child(s, node, in);
         return unlink(p) < 0 ? -lx_errno(errno) : 0;
     }
     case FUSE_RMDIR: {
-        g_autofree char *p = child(node, in);
+        g_autofree char *p = child(s, node, in);
         return rmdir(p) < 0 ? -lx_errno(errno) : 0;
     }
     case FUSE_RENAME:
@@ -407,8 +416,8 @@ static int handle(VirtIOFSMac *s, struct fuse_in_header *h, const void *in, size
         if (!nd) {
             return -116;
         }
-        g_autofree char *from = child(node, names);
-        g_autofree char *to = child(nd, names + strlen(names) + 1);
+        g_autofree char *from = child(s, node, names);
+        g_autofree char *to = child(s, nd, names + strlen(names) + 1);
         unsigned mflags = (flags & 1 ? RENAME_EXCL : 0) | (flags & 2 ? RENAME_SWAP : 0);
         if ((flags & 4) || renamex_np(from, to, mflags) < 0) {   /* 4: RENAME_WHITEOUT */
             return (flags & 4) ? -22 : -lx_errno(errno);
@@ -422,7 +431,7 @@ static int handle(VirtIOFSMac *s, struct fuse_in_header *h, const void *in, size
         if (!old) {
             return -116;
         }
-        g_autofree char *p = child(node, (const char *)(a + 1));
+        g_autofree char *p = child(s, node, (const char *)(a + 1));
         if (link(old->path, p) < 0) {
             return -lx_errno(errno);
         }
@@ -438,7 +447,7 @@ static int handle(VirtIOFSMac *s, struct fuse_in_header *h, const void *in, size
             fd = open(node->path, mac_oflags(a->flags & ~(0100 | 0200)));
         } else {
             NEED(struct fuse_create_in);
-            p = child(node, (const char *)(a + 1));
+            p = child(s, node, (const char *)(a + 1));
             fd = open(p, mac_oflags(a->flags) | O_CREAT, a->mode & 07777 & ~a->umask);
         }
         if (fd < 0) {
@@ -512,6 +521,29 @@ static int handle(VirtIOFSMac *s, struct fuse_in_header *h, const void *in, size
             int e = errno;
             g_free(fh);
             return -lx_errno(e);
+        }
+        if (s->reserve_dir && node->id == FUSE_ROOT_ID) {
+            /* The Mac's entry of the reserved name left out; the guest's own (the empty folder) in its place. */
+            int k = 0;
+            for (int i = 0; i < fh->nents; i++) {
+                if (!strcmp(fh->ents[i]->d_name, s->reserve)) {
+                    free(fh->ents[i]);
+                } else {
+                    fh->ents[k++] = fh->ents[i];
+                }
+            }
+            struct stat st;
+            struct dirent *d = calloc(1, sizeof(*d));
+            if (d && lstat(s->reserve_dir, &st) == 0) {
+                g_strlcpy(d->d_name, s->reserve, sizeof(d->d_name));
+                d->d_type = DT_DIR;
+                d->d_ino = st.st_ino;
+                fh->ents = realloc(fh->ents, (k + 1) * sizeof(*fh->ents));
+                fh->ents[k++] = d;
+            } else {
+                free(d);
+            }
+            fh->nents = k;
         }
         fh->dirpath = g_strdup(node->path);
         uint64_t id = s->next_fh++;
@@ -643,6 +675,17 @@ static void fs_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "virtio-fs-mac: tag of 1 to 36 characters needed");
         return;
     }
+    if (s->reserve && *s->reserve) {
+        if (strchr(s->reserve, '/') || !strcmp(s->reserve, ".") || !strcmp(s->reserve, "..")) {
+            error_setg(errp, "virtio-fs-mac: reserve is one name, not a path");
+            return;
+        }
+        s->reserve_dir = g_dir_make_tmp("jacket-fs-XXXXXX", NULL);
+        if (!s->reserve_dir) {
+            error_setg(errp, "virtio-fs-mac: no folder for the reserved name");
+            return;
+        }
+    }
     virtio_init(vdev, VIRTIO_ID_FS, sizeof(struct virtio_fs_config));
     s->hiprio = virtio_add_queue(vdev, 128, handle_queue);
     s->req = virtio_add_queue(vdev, 1024, handle_queue);
@@ -673,11 +716,16 @@ static void fs_unrealize(DeviceState *dev)
     virtio_delete_queue(s->hiprio);
     virtio_delete_queue(s->req);
     virtio_cleanup(vdev);
+    if (s->reserve_dir) {
+        rmdir(s->reserve_dir);
+        g_free(s->reserve_dir);
+    }
 }
 
 static const Property fs_properties[] = {
     DEFINE_PROP_STRING("path", VirtIOFSMac, path),
     DEFINE_PROP_STRING("tag", VirtIOFSMac, tag),
+    DEFINE_PROP_STRING("reserve", VirtIOFSMac, reserve),
     DEFINE_PROP_UINT32("timeout", VirtIOFSMac, timeout, 1),
 };
 
